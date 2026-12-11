@@ -11,6 +11,7 @@ data/
 database/*.db
 database/*.sqlite
 integrations/google_service_account.json
+.streamlit/secrets.toml
 
 **/*backup*
 **/*before_client_registration*

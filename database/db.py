@@ -1,10 +1,13 @@
 
+import os
 import sqlite3
 from pathlib import Path
 from contextlib import contextmanager
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "data" / "searchpilot.db"
+DB_PATH = Path(
+    os.getenv("SEARCHPILOT_DB_PATH", BASE_DIR / "data" / "searchpilot.db")
+)
 
 
 def get_connection():
@@ -132,6 +135,31 @@ def initialize_database():
 
         CREATE INDEX IF NOT EXISTS idx_email_project
         ON email_deliveries(project_id);
+        """)
+
+        for column in (
+            "title TEXT",
+            "priority TEXT NOT NULL DEFAULT 'Medium'",
+            "deadline TEXT",
+            "assigned_by TEXT",
+            "completion_time TEXT",
+            "result_link TEXT",
+        ):
+            name = column.split()[0]
+            exists = db.execute(
+                "PRAGMA table_info(tasks)"
+            ).fetchall()
+            if not any(row["name"] == name for row in exists):
+                db.execute(f"ALTER TABLE tasks ADD COLUMN {column}")
+
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            employee TEXT NOT NULL,
+            role TEXT NOT NULL,
+            message TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         """)
 
     print("SearchPilot AI database initialized successfully.")

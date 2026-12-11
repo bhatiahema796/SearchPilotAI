@@ -1,54 +1,69 @@
-
 import json
+import os
 import sqlite3
 import sys
+import uuid
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-
-# =====================================================
-# CONFIGURATION
-# =====================================================
-
-st.set_page_config(
-    page_title="SearchPilot AI Dashboard",
-    page_icon="🚀",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
-REPORTS_DIR = BASE_DIR / "reports"
-TASKS_FILE = DATA_DIR / "tasks.json"
 DB_FILE = DATA_DIR / "searchpilot.db"
-
 sys.path.insert(0, str(BASE_DIR))
 
-from shared.project_service import create_project
+load_dotenv(BASE_DIR / ".env")
+
+for secret_name in (
+    "BOSS_USERNAME",
+    "BOSS_PASSWORD",
+    "GOOGLE_SHEET_ID",
+    "GOOGLE_SERVICE_ACCOUNT_JSON",
+    "GMAIL_ADDRESS",
+    "GMAIL_APP_PASSWORD",
+    "GMAIL_TO",
+    "OPENROUTER_API_KEY",
+    "OPENROUTER_MODEL",
+):
+    if secret_name not in os.environ:
+        try:
+            secret_value = st.secrets.get(secret_name)
+        except (KeyError, FileNotFoundError):
+            secret_value = None
+        if secret_value:
+            os.environ[secret_name] = str(secret_value)
+
+from database.db import initialize_database, get_db
+from shared.project_service import create_project, get_project
 from shared.project_runner import run_project
+from shared.ai_engine import ask_ai
+from integrations.google_sheets import log_task
+from shared.boss_task_runner import start_boss_task
 
+st.set_page_config(
+    page_title="SearchPilot AI - Boss Command Center",
+    page_icon=":material/rocket_launch:",
+    layout="wide",
+)
 
-# =====================================================
-# EMPLOYEES
-# =====================================================
+initialize_database()
 
 EMPLOYEES = [
-    ("Project Manager", "project-manager", "👩‍💼", "Task coordination"),
-    ("Keyword Researcher", "keyword-researcher", "🔎", "SEO keyword research"),
-    ("SEO Content Writer", "seo-content-writer", "✍️", "SEO content creation"),
-    ("Technical SEO Auditor", "technical-seo-auditor", "🛠️", "Technical SEO"),
-    ("AEO Specialist", "aeo-specialist", "🤖", "Answer Engine Optimization"),
-    ("Competitor Analyst", "competitor-analyst", "📊", "Competitor research"),
-    ("Performance Analyst", "performance-analyst", "📈", "Performance analysis"),
-    ("Quality Auditor", "quality-auditor", "✅", "Quality verification")
+    ("Project Manager", "project-manager", ":material/manage_accounts:", "Coordinates the agency"),
+    ("Keyword Researcher", "keyword-researcher", ":material/search:", "SEO keyword research"),
+    ("SEO Content Writer", "seo-content-writer", ":material/edit_note:", "SEO content creation"),
+    ("Technical SEO Auditor", "technical-seo-auditor", ":material/build:", "Technical SEO audits"),
+    ("AEO Specialist", "aeo-specialist", ":material/psychology:", "Answer engine optimization"),
+    ("Competitor Analyst", "competitor-analyst", ":material/monitoring:", "Competitor analysis"),
+    ("Performance Analyst", "performance-analyst", ":material/analytics:", "Performance reporting"),
+    ("Quality Auditor", "quality-auditor", ":material/verified:", "Quality verification"),
 ]
+EMPLOYEE_MAP = {name: slug for name, slug, _, _ in EMPLOYEES}
+EMPLOYEE_SLUG_MAP = {slug: name for name, slug, _, _ in EMPLOYEES}
 
-
-# =====================================================
-# DATABASE
-# =====================================================
 
 def get_connection():
     connection = sqlite3.connect(DB_FILE, timeout=30)
@@ -58,978 +73,490 @@ def get_connection():
 
 def fetch_all(query, params=()):
     with get_connection() as connection:
-        return [
-            dict(row)
-            for row in connection.execute(query, params).fetchall()
-        ]
+        return [dict(row) for row in connection.execute(query, params).fetchall()]
 
 
-def fetch_one(query, params=()):
-    with get_connection() as connection:
-        row = connection.execute(query, params).fetchone()
-        return dict(row) if row else None
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def load_json_file(path, default=None):
-    if default is None:
-        default = []
-
-    try:
-        if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        pass
-
-    return default
-
-
-def parse_json(value):
-    if isinstance(value, (dict, list)):
-        return value
-
-    if not value:
-        return {}
-
-    try:
-        return json.loads(value)
-    except (ValueError, TypeError):
-        return {}
+def normalize_status(status):
+    status = str(status or "Queued")
+    return {
+        "Pending": "Queued",
+        "Assigned": "Queued",
+        "In Progress": "In Progress",
+        "Under Review": "In Progress",
+        "Submitted for Review": "In Progress",
+        "Needs Revision": "Blocked",
+        "Rejected": "Blocked",
+        "Failed": "Blocked",
+        "Completed": "Completed",
+    }.get(status, status if status in ("Queued", "In Progress", "Blocked", "Completed") else "Queued")
 
 
-def load_dashboard_data():
+def load_data():
     projects = fetch_all("""
-        SELECT
-            p.project_id,
-            p.client_id,
-            c.company_name,
-            c.email,
-            p.website_url,
-            p.category,
-            p.country,
-            p.audience,
-            p.services,
-            p.seo_goals,
-            p.competitors,
-            p.status,
-            p.created_at,
-            p.updated_at
+        SELECT p.*, c.company_name, c.email
         FROM projects p
-        LEFT JOIN clients c ON p.client_id = c.id
+        JOIN clients c ON c.id = p.client_id
         ORDER BY p.created_at DESC
     """)
-
-    tasks = fetch_all("""
-        SELECT *
-        FROM tasks
-        ORDER BY created_at DESC
-    """)
-
-    logs = fetch_all("""
-        SELECT *
-        FROM activity_logs
-        ORDER BY timestamp DESC
-    """)
-
-    evidence = fetch_all("""
-        SELECT *
-        FROM website_evidence
-        ORDER BY collected_at DESC
-    """)
-
-    reports = fetch_all("""
-        SELECT *
-        FROM reports
-        ORDER BY created_at DESC
-    """)
-
-    try:
-        emails = fetch_all("""
-            SELECT *
-            FROM email_deliveries
-            ORDER BY created_at DESC
-        """)
-    except sqlite3.Error:
-        emails = []
-
-    return projects, tasks, logs, evidence, reports, emails
+    tasks = fetch_all("SELECT * FROM tasks ORDER BY created_at DESC")
+    logs = fetch_all("SELECT * FROM activity_logs ORDER BY timestamp DESC")
+    reports = fetch_all("SELECT * FROM reports ORDER BY created_at DESC")
+    emails = fetch_all("SELECT * FROM email_deliveries ORDER BY created_at DESC")
+    evidence = fetch_all("SELECT * FROM website_evidence ORDER BY collected_at DESC")
+    return projects, tasks, logs, reports, emails, evidence
 
 
-# =====================================================
-# DESIGN
-# =====================================================
-
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Outfit:wght@500;600;700;800&display=swap');
-
-html, body, [class*="css"] {
-    font-family: 'DM Sans', sans-serif;
-}
-
-.stApp {
-    background: linear-gradient(135deg,#f5f7ff,#eef2ff);
-}
-
-[data-testid="stSidebar"] {
-    background: linear-gradient(180deg,#171936,#29265c);
-}
-
-[data-testid="stSidebar"] * {
-    color: white;
-}
-
-.hero {
-    background: linear-gradient(115deg,#191c43,#4140a4 58%,#348bc4);
-    padding: 30px 34px;
-    border-radius: 20px;
-    margin-bottom: 24px;
-    box-shadow: 0 10px 25px rgba(49,47,125,.17);
-}
-
-.hero-label {
-    color: #c7d2fe;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 3px;
-}
-
-.hero-title {
-    font-family: Outfit;
-    font-size: 36px;
-    font-weight: 800;
-    color: white;
-}
-
-.hero-subtitle {
-    color: #e0e7ff;
-    font-size: 15px;
-}
-
-.section-title {
-    font-family: Outfit;
-    color: #20234b;
-    font-size: 23px;
-    font-weight: 700;
-    margin: 15px 0;
-}
-
-.employee-card {
-    background: white;
-    border: 1px solid #e5e9f8;
-    border-radius: 15px;
-    padding: 17px;
-    min-height: 115px;
-    margin-bottom: 12px;
-    box-shadow: 0 5px 16px rgba(30,41,90,.05);
-}
-
-.employee-name {
-    color: #22264f;
-    font-weight: 700;
-    font-size: 15px;
-    margin-top: 8px;
-}
-
-.employee-role {
-    color: #777f9c;
-    font-size: 12px;
-    margin-top: 5px;
-}
-
-div[data-testid="stMetric"] {
-    background: white;
-    border: 1px solid #e4e8f5;
-    border-radius: 15px;
-    padding: 16px;
-    box-shadow: 0 5px 16px rgba(30,41,90,.05);
-}
-
-h1, h2, h3 {
-    font-family: Outfit;
-}
-</style>
-""", unsafe_allow_html=True)
+@st.cache_data(ttl=10)
+def load_cached_data():
+    return load_data()
 
 
-def section(title, description=None):
-    st.markdown(
-        f'<div class="section-title">{title}</div>',
-        unsafe_allow_html=True
-    )
-    if description:
-        st.caption(description)
+projects, tasks, logs, reports, emails, evidence = load_cached_data()
 
+if "boss_authenticated" not in st.session_state:
+    st.session_state.boss_authenticated = False
 
-def show_table(data, message="No records available."):
-    if data:
-        st.dataframe(
-            pd.DataFrame(data),
-            use_container_width=True,
-            hide_index=True
-        )
-    else:
-        st.info(message)
+expected_user = os.getenv("BOSS_USERNAME")
+expected_password = os.getenv("BOSS_PASSWORD")
 
+if not expected_user or not expected_password:
+    st.error("Boss login is not configured. Set BOSS_USERNAME and BOSS_PASSWORD in the project .env file.")
+    st.stop()
 
-# =====================================================
-# LOAD DATA
-# =====================================================
-
-try:
-    (
-        projects,
-        all_tasks,
-        all_logs,
-        all_evidence,
-        all_reports,
-        all_emails
-    ) = load_dashboard_data()
-
-    db_error = None
-
-except Exception as error:
-    projects = []
-    all_tasks = []
-    all_logs = []
-    all_evidence = []
-    all_reports = []
-    all_emails = []
-    db_error = str(error)
-
-
-local_tasks = load_json_file(TASKS_FILE, [])
-
-local_task_lookup = {
-    task.get("task_id"): task
-    for task in local_tasks
-    if task.get("task_id")
-}
-
-
-# =====================================================
-# SIDEBAR
-# =====================================================
-
-with st.sidebar:
-
-    st.markdown("""
-    <div style="padding:12px 5px 24px 5px;">
-        <div style="font-size:30px;">🚀</div>
-        <div style="font-family:Outfit;font-size:23px;font-weight:800;">
-            SearchPilot AI
-        </div>
-        <div style="font-size:11px;color:#c7c9ee;">
-            SEO & AEO AUTOMATION AGENCY
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    st.markdown("---")
-
-    page = st.radio(
-        "WORKSPACE",
-        [
-            "Overview",
-            "New Client Registration",
-            "Projects",
-            "Employees",
-            "Tasks",
-            "Quality Assurance",
-            "Activity Logs",
-            "Reports",
-            "Email Deliveries",
-            "Website Evidence"
-        ]
-    )
-
-    st.markdown("---")
-    st.write("👥 8 AI Employees")
-    st.write("🗄️ SQLite Database")
-    st.write("🔗 Google Sheets Logging")
-
-    if st.button("🔄 Refresh Dashboard", use_container_width=True):
-        st.rerun()
-
-
-if db_error:
-    st.error(f"Database connection error: {db_error}")
+if not st.session_state.boss_authenticated:
+    st.markdown("## Boss Command Center")
+    st.caption("SearchPilot AI - autonomous SEO and AEO agency")
+    with st.container(border=True):
+        st.subheader("Boss login")
+        username = st.text_input("Username")
+        password = st.text_input("Password", type="password")
+        if st.button("Sign in", type="primary", width="stretch"):
+            if username == expected_user and password == expected_password:
+                st.session_state.boss_authenticated = True
+                st.rerun()
+            else:
+                st.error("Invalid Boss credentials.")
     st.stop()
 
 
-# =====================================================
-# CLIENT REGISTRATION
-# =====================================================
+def add_chat(employee, role, message):
+    with get_db() as db:
+        db.execute(
+            "INSERT INTO chat_history (employee, role, message, created_at) VALUES (?, ?, ?, ?)",
+            (employee, role, message, now_iso()),
+        )
 
-if page == "New Client Registration":
 
-    st.markdown("""
-    <div class="hero">
-        <div class="hero-label">CLIENT ONBOARDING</div>
-        <div class="hero-title">Register New Client</div>
-        <div class="hero-subtitle">
-            Create a separate SEO and AEO automation project.
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
+def get_chat(employee):
+    with get_db() as db:
+        rows = db.execute(
+            "SELECT role, message, created_at FROM chat_history WHERE employee = ? ORDER BY id",
+            (employee,),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
-    section(
-        "Client Information",
-        "Enter the business details to create a new project."
-    )
 
-    with st.form("new_client_form"):
+def ledger_task(task_id, assigned_by, employee, description, priority, status, deadline="", result_link="", completion_time=""):
+    try:
+        log_task(task_id, now_iso(), assigned_by, employee, description, priority, normalize_status(status), result_link, completion_time, deadline)
+    except Exception as error:
+        st.warning(f"Google Sheet ledger is unavailable: {error}")
 
-        col1, col2 = st.columns(2)
 
-        with col1:
-            company_name = st.text_input(
-                "Company / Business Name *"
+def create_boss_task(project_id, title, description, employee, priority, deadline):
+    task_id = "TASK-" + uuid.uuid4().hex[:10].upper()
+    timestamp = now_iso()
+    with get_db() as db:
+        db.execute(
+            """
+            INSERT INTO tasks (
+                task_id, project_id, employee, description, title, priority, deadline,
+                assigned_by, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Queued', ?)
+            """,
+            (task_id, project_id, employee, description, title, priority, deadline, "Boss", timestamp),
+        )
+        db.execute(
+            """
+            INSERT INTO activity_logs (project_id, agent_name, task_performed, output_status, timestamp)
+            VALUES (?, ?, ?, 'Queued', ?)
+            """,
+            (project_id, employee, title, timestamp),
+        )
+    ledger_task(task_id, "Boss", employee, f"{title}: {description}", priority, "Queued", deadline)
+    st.cache_data.clear()
+    start_boss_task(task_id)
+    return task_id
+
+
+def update_task_status(task_id, status, output="", error="", result_link=""):
+    timestamp = now_iso()
+    normalized = normalize_status(status)
+    with get_db() as db:
+        db.execute(
+            """
+            UPDATE tasks SET status = ?, output = COALESCE(NULLIF(?, ''), output),
+            error = NULLIF(?, ''), result_link = NULLIF(?, ''),
+            started_at = COALESCE(started_at, ?),
+            completed_at = CASE WHEN ? = 'Completed' THEN ? ELSE completed_at END,
+            completion_time = CASE WHEN ? = 'Completed' THEN ? ELSE completion_time END
+            WHERE task_id = ?
+            """,
+            (normalized, output, error, result_link, timestamp, normalized, timestamp,
+             normalized, timestamp, task_id),
+        )
+        task = db.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if task:
+            db.execute(
+                "INSERT INTO activity_logs (project_id, agent_name, task_performed, output_status, timestamp) VALUES (?, ?, ?, ?, ?)",
+                (task["project_id"], task["employee"], task["title"] or task["description"], normalized, timestamp),
             )
-
-            client_email = st.text_input(
-                "Client Email Address *"
-            )
-
-            website_url = st.text_input(
-                "Website URL *",
-                placeholder="https://example.com"
-            )
-
-            category = st.text_input(
-                "Business Category"
-            )
-
-        with col2:
-            country = st.text_input("Country")
-            audience = st.text_area("Target Audience")
-            services = st.text_area("Products / Services")
-
-        seo_goals = st.text_area(
-            "SEO and AEO Goals",
-            placeholder="Describe what the client wants to achieve..."
+    if task:
+        ledger_task(
+            task_id,
+            task["assigned_by"] or "Boss",
+            task["employee"],
+            task["title"] or task["description"],
+            task["priority"] or "Medium",
+            normalized,
+            task["deadline"] or "",
+            result_link,
+            timestamp if normalized == "Completed" else "",
         )
-
-        competitors = st.text_area(
-            "Competitor Websites",
-            placeholder="Enter competitor websites separated by commas."
-        )
-
-        submitted = st.form_submit_button(
-            "🚀 Register Client & Create Project",
-            use_container_width=True
-        )
-
-        if submitted:
-
-            if not company_name.strip():
-                st.error("Company name is required.")
-
-            elif not client_email.strip() or "@" not in client_email:
-                st.error("Enter a valid client email address.")
-
-            elif not website_url.strip().startswith(("http://", "https://")):
-                st.error("Website URL must start with http:// or https://.")
-
-            else:
-
-                try:
-                    result = create_project(
-                        company_name=company_name.strip(),
-                        website_url=website_url.strip(),
-                        email=client_email.strip(),
-                        category=category.strip(),
-                        country=country.strip(),
-                        audience=audience.strip(),
-                        services=services.strip(),
-                        seo_goals=seo_goals.strip(),
-                        competitors=competitors.strip()
-                    )
-
-                    st.session_state["new_project_id"] = result["project_id"]
-
-                    st.success(
-                        f"Client registered successfully! "
-                        f"Project ID: {result['project_id']}"
-                    )
-
-                    st.write("**Company:**", result["company_name"])
-                    st.write("**Website:**", result["website_url"])
-                    st.write("**Initial Status:**", result["status"])
-
-                    st.info(
-                        "Seven project tasks have been created. "
-                        "Refresh the dashboard to see the new project."
-                    )
-
-                except Exception as error:
-                    st.error(f"Client registration failed: {error}")
-
-    if st.session_state.get("new_project_id"):
-        st.write(
-            "Latest Project ID:",
-            st.session_state["new_project_id"]
-        )
+    st.cache_data.clear()
 
 
-# =====================================================
-# PROJECT SELECTOR FOR OTHER PAGES
-# =====================================================
+def pm_answer(prompt):
+    _, task_rows, _, _, _, _ = load_data()
+    prompt_lower = prompt.lower()
 
-else:
+    running = [t for t in task_rows if normalize_status(t["status"]) == "In Progress"]
+    queued = [t for t in task_rows if normalize_status(t["status"]) == "Queued"]
+    blocked = [t for t in task_rows if normalize_status(t["status"]) == "Blocked"]
+    completed = [t for t in task_rows if normalize_status(t["status"]) == "Completed"]
 
-    st.markdown("""
-    <div class="hero">
-        <div class="hero-label">BUSINESS WORKSPACE</div>
-        <div class="hero-title">SearchPilot AI</div>
-        <div class="hero-subtitle">
-            SEO & AEO Automation Agency
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
+    if "running" in prompt_lower or "projects/tasks" in prompt_lower:
+        return f"There are currently **{len(running)} tasks in progress** and **{len(queued)} queued** across the agency."
 
-    if not projects:
-        st.warning("No client projects found. Register your first client.")
-        st.stop()
+    if "blocked" in prompt_lower:
+        if not blocked:
+            return "There are currently no blocked tasks."
+        lines = [f"- **{t['task_id']}** | {EMPLOYEE_SLUG_MAP.get(t['employee'], t['employee'])}: {t['title'] or t['description']}. Reason: {t['error'] or 'No block reason recorded.'}" for t in blocked]
+        return "Blocked tasks:\n" + "\n".join(lines)
 
-    project_options = {
-        f'{p["company_name"] or "Unknown Client"} | {p["project_id"]}': p
-        for p in projects
-    }
+    if "sales" in prompt_lower or "lead" in prompt_lower:
+        return "This SearchPilot AI agency does not have a Sales or Outbound employee. The agency reports SEO/AEO performance instead of lead-generation records."
 
-    selected_label = st.sidebar.selectbox(
-        "SELECT CLIENT PROJECT",
-        list(project_options.keys())
-    )
+    if "post" in prompt_lower or "published" in prompt_lower:
+        today = datetime.now(timezone.utc).date().isoformat()
+        post_tasks = [t for t in task_rows if t["employee"] == "seo-content-writer" and (t["completed_at"] or "").startswith(today)]
+        if not post_tasks:
+            return "0 posts are recorded as published today. No publication platform is recorded in the ledger."
+        return f"{len(post_tasks)} content task(s) completed today. Platforms: not recorded."
 
-    selected_project = project_options[selected_label]
-    project_id = selected_project["project_id"]
-
-    project_tasks = [
-        task for task in all_tasks
-        if task["project_id"] == project_id
-    ]
-
-    project_logs = [
-        log for log in all_logs
-        if log["project_id"] == project_id
-    ]
-
-    project_evidence = [
-        item for item in all_evidence
-        if item["project_id"] == project_id
-    ]
-
-    project_reports = [
-        report for report in all_reports
-        if report["project_id"] == project_id
-    ]
-
-    project_emails = [
-        email for email in all_emails
-        if email["project_id"] == project_id
-    ]
-
-    st.caption(
-        f'Client: {selected_project["company_name"]} | '
-        f'Project ID: {project_id}'
-    )
-
-
-    # =================================================
-    # OVERVIEW
-    # =================================================
-
-    if page == "Overview":
-
-        section("Agency Overview")
-
-        completed = sum(
-            1 for task in project_tasks
-            if task["status"] == "Completed"
-        )
-
-        failed = sum(
-            1 for task in project_tasks
-            if task["status"] == "Failed"
-        )
-
-        col1, col2, col3, col4 = st.columns(4)
-
-        col1.metric("AI Employees", 8)
-        col2.metric("Project Tasks", len(project_tasks))
-        col3.metric("Completed Tasks", completed)
-        col4.metric("Failed Tasks", failed)
-
-        st.markdown("---")
-
-        left, right = st.columns(2)
-
-        with left:
-            section("Client Information")
-
-            st.write("**Company:**", selected_project["company_name"])
-            st.write("**Email:**", selected_project["email"])
-            st.write("**Website:**", selected_project["website_url"])
-            st.write("**Project ID:**", project_id)
-            st.write("**Status:**", selected_project["status"])
-            st.write("**Country:**", selected_project["country"])
-
-        with right:
-            section("Task Status")
-
-            if project_tasks:
-                counts = (
-                    pd.DataFrame(project_tasks)["status"]
-                    .value_counts()
-                )
-                st.bar_chart(counts)
-
-        st.markdown("---")
-        section("AI Employee Directory")
-
-        columns = st.columns(4)
-
-        for index, employee in enumerate(EMPLOYEES):
-            with columns[index % 4]:
-                st.markdown(
-                    f"""
-                    <div class="employee-card">
-                        <div style="font-size:25px;">{employee[2]}</div>
-                        <div class="employee-name">{employee[0]}</div>
-                        <div class="employee-role">{employee[3]}</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
-
-        section("Recent Activity")
-
-        show_table([
-            {
-                "Timestamp": log["timestamp"],
-                "Agent": log["agent_name"],
-                "Task": log["task_performed"],
-                "Status": log["output_status"]
-            }
-            for log in project_logs[:10]
-        ])
-
-
-    # =================================================
-    # PROJECTS
-    # =================================================
-
-    elif page == "Projects":
-
-        section("All Client Projects")
-
-        project_rows = []
-
-        for project in projects:
-
-            tasks = [
-                task for task in all_tasks
-                if task["project_id"] == project["project_id"]
-            ]
-
-            project_rows.append({
-                "Project ID": project["project_id"],
-                "Client": project["company_name"],
-                "Email": project["email"],
-                "Website": project["website_url"],
-                "Status": project["status"],
-                "Total Tasks": len(tasks),
-                "Completed": sum(
-                    1 for task in tasks
-                    if task["status"] == "Completed"
-                ),
-                "Created": project["created_at"]
-            })
-
-        show_table(project_rows)
-
-        section("Selected Project Details")
-
-        st.json({
-            "company": selected_project["company_name"],
-            "email": selected_project["email"],
-            "website": selected_project["website_url"],
-            "category": selected_project["category"],
-            "country": selected_project["country"],
-            "audience": selected_project["audience"],
-            "services": selected_project["services"],
-            "seo_goals": selected_project["seo_goals"],
-            "competitors": selected_project["competitors"]
-        })
-
-        st.markdown("---")
-        section("Project Execution")
-
-        st.warning(
-            "Running a project starts website crawling, AI specialist execution "
-            "and Quality Auditor verification. It may take some time."
-        )
-
-        if st.button(
-            "▶ Run Project Manager Workflow",
-            type="primary",
-            use_container_width=True
-        ):
-
+    if "completed" in prompt_lower and ("week" in prompt_lower or "most" in prompt_lower):
+        since = datetime.now(timezone.utc) - timedelta(days=7)
+        counts = {}
+        for task in completed:
+            stamp = task["completed_at"] or task["completed_at"] or ""
             try:
-                with st.spinner(
-                    "Project Manager is coordinating the AI employees..."
-                ):
-                    result = run_project(project_id)
+                parsed = datetime.fromisoformat(stamp)
+            except Exception:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            if parsed >= since:
+                counts[task["employee"]] = counts.get(task["employee"], 0) + 1
+        if not counts:
+            return "No employee completed a task in the last 7 days."
+        employee = max(counts, key=counts.get)
+        return f"**{EMPLOYEE_SLUG_MAP.get(employee, employee)}** completed the most tasks this week: {counts[employee]}."
 
-                st.success("Project workflow finished.")
-                st.json(result)
+    if "status" in prompt_lower or "summary" in prompt_lower:
+        return f"Agency status: {len(completed)} completed, {len(running)} in progress, {len(queued)} queued, and {len(blocked)} blocked tasks."
 
-                st.info(
-                    "Refresh the dashboard to load updated task, QA and email records."
-                )
-
-            except Exception as error:
-                st.error(f"Project execution error: {error}")
-
-
-    # =================================================
-    # EMPLOYEES
-    # =================================================
-
-    elif page == "Employees":
-
-        section("AI Employee Directory")
-
-        columns = st.columns(2)
-
-        for index, employee in enumerate(EMPLOYEES):
-
-            employee_tasks = [
-                task for task in project_tasks
-                if task["employee"] == employee[1]
-            ]
-
-            status = (
-                employee_tasks[0]["status"]
-                if employee_tasks
-                else "No task assigned"
-            )
-
-            with columns[index % 2]:
-
-                st.markdown(
-                    f"""
-                    <div class="employee-card">
-                        <div style="font-size:27px;">{employee[2]}</div>
-                        <div class="employee-name">{employee[0]}</div>
-                        <div class="employee-role">{employee[3]}</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
-
-                st.write("**Task Status:**", status)
+    return "I can answer from the live ledger. Ask for running tasks, blocked tasks, completed work this week, sales/lead status, or today's published posts."
 
 
-    # =================================================
-    # TASKS
-    # =================================================
+with st.sidebar:
+    st.markdown("### SearchPilot AI")
+    st.caption("Boss Command Center")
+    page = st.radio(
+        "Workspace",
+        [
+            "Overview",
+            "Assign task",
+            "Live task board",
+            "Reports",
+            "Project Manager chat",
+            "Employee chat",
+            "Employee overview",
+            "Client registration",
+        ],
+        label_visibility="collapsed",
+    )
+    st.markdown("---")
+    if st.button("Sign out", icon=":material/logout:", width="stretch"):
+        st.session_state.boss_authenticated = False
+        st.rerun()
 
-    elif page == "Tasks":
 
-        section("Project Task Management")
+if not projects and page != "Client registration":
+    st.info("Register the first client before using agency operations.")
+    page = "Client registration"
 
-        if project_tasks:
 
-            search = st.text_input("Search employee or task")
+if page == "Overview":
+    st.title("Agency overview")
+    running = sum(normalize_status(t["status"]) == "In Progress" for t in tasks)
+    completed = sum(normalize_status(t["status"]) == "Completed" for t in tasks)
+    blocked = sum(normalize_status(t["status"]) == "Blocked" for t in tasks)
+    with st.container(horizontal=True):
+        st.metric("Employees", 8, border=True)
+        st.metric("Active projects", sum(p["status"] not in ("Quality Approved",) for p in projects), border=True)
+        st.metric("Running tasks", running, border=True)
+        st.metric("Completed tasks", completed, border=True)
+        st.metric("Blocked tasks", blocked, border=True)
 
-            statuses = sorted({
-                str(task["status"])
-                for task in project_tasks
-            })
+    c1, c2 = st.columns([2, 1])
+    with c1:
+        st.subheader("Task status")
+        status_counts = pd.Series([normalize_status(t["status"]) for t in tasks]).value_counts()
+        if not status_counts.empty:
+            st.bar_chart(status_counts, alt="Task counts by status")
+    with c2:
+        st.subheader("Latest activity")
+        show_logs = [{
+            "Employee": EMPLOYEE_SLUG_MAP.get(x["agent_name"], x["agent_name"]),
+            "Status": x["output_status"],
+            "Time": x["timestamp"],
+        } for x in logs[:8]]
+        st.dataframe(pd.DataFrame(show_logs), hide_index=True, alt="Recent agency activity")
 
-            status_filter = st.selectbox(
-                "Filter by status",
-                ["All"] + statuses
-            )
 
-            filtered = []
-
-            for task in project_tasks:
-
-                if status_filter != "All" and task["status"] != status_filter:
-                    continue
-
-                if search:
-                    content = (
-                        str(task["employee"]) + " " +
-                        str(task["description"])
-                    ).lower()
-
-                    if search.lower() not in content:
-                        continue
-
-                filtered.append(task)
-
-            show_table([
-                {
-                    "Task ID": task["task_id"],
-                    "Employee": task["employee"],
-                    "Description": task["description"],
-                    "Status": task["status"],
-                    "Created": task["created_at"],
-                    "Completed": task["completed_at"]
-                }
-                for task in filtered
-            ])
-
-            for task in filtered:
-
-                with st.expander(
-                    f'{task["employee"]} | {task["status"]}'
-                ):
-
-                    st.write("**Description:**", task["description"])
-
-                    if task["output"]:
-                        st.text(str(task["output"])[:5000])
-
-                    if task["error"]:
-                        st.error(task["error"])
-
+elif page == "Client registration":
+    st.title("Client registration")
+    with st.form("client_registration"):
+        c1, c2 = st.columns(2)
+        with c1:
+            company = st.text_input("Company name")
+            email = st.text_input("Email")
+            website = st.text_input("Website", placeholder="https://example.com")
+        with c2:
+            category = st.text_input("Business category")
+            country = st.text_input("Country")
+            audience = st.text_area("Target audience")
+        services = st.text_area("Services")
+        goals = st.text_area("SEO and AEO goals")
+        competitors = st.text_area("Competitor websites")
+        submitted = st.form_submit_button("Register client", type="primary")
+    if submitted:
+        if not company or not website.startswith(("http://", "https://")):
+            st.error("A company name and valid website URL are required.")
         else:
-            st.info("No tasks found.")
+            result = create_project(company, website, email, category, country, audience, services, goals, competitors)
+            st.success(f"Project created: {result['project_id']}")
+            st.cache_data.clear()
+            st.rerun()
 
 
-    # =================================================
-    # QUALITY ASSURANCE
-    # =================================================
+elif page == "Assign task":
+    st.title("Assign a task")
+    project_options = {f'{p["company_name"]} | {p["project_id"]}': p["project_id"] for p in projects}
+    project_label = st.selectbox("Client project", list(project_options))
+    project_id = project_options[project_label]
+    with st.form("assign_task"):
+        title = st.text_input("Task title")
+        description = st.text_area("Task description")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            employee_label = st.selectbox("Assigned employee", [name for name, *_ in EMPLOYEES])
+        with c2:
+            priority = st.selectbox("Priority", ["Low", "Medium", "High", "Critical"])
+        with c3:
+            deadline = st.date_input("Deadline", value=date.today() + timedelta(days=1))
+        submitted = st.form_submit_button("Assign task", type="primary")
+    if submitted:
+        if not title or not description:
+            st.error("Task title and description are required.")
+        else:
+            task_id = create_boss_task(project_id, title, description, EMPLOYEE_MAP[employee_label], priority, deadline.isoformat())
+            st.success(f"Task {task_id} assigned to {employee_label}.")
 
-    elif page == "Quality Assurance":
 
-        section("Quality Auditor Verification")
+elif page == "Live task board":
+    st.title("Live task board")
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        employee_filter = st.selectbox("Employee", ["All"] + [name for name, *_ in EMPLOYEES])
+    with c2:
+        status_filter = st.selectbox("Status", ["All", "Queued", "In Progress", "Blocked", "Completed"])
+    with c3:
+        priority_filter = st.selectbox("Priority", ["All", "Low", "Medium", "High", "Critical"])
+    with c4:
+        date_filter = st.date_input("Deadline on or after", value=None)
 
-        specialist_rows = []
+    filtered = []
+    for task in tasks:
+        employee_name = EMPLOYEE_SLUG_MAP.get(task["employee"], task["employee"])
+        if employee_filter != "All" and employee_name != employee_filter:
+            continue
+        if status_filter != "All" and normalize_status(task["status"]) != status_filter:
+            continue
+        if priority_filter != "All" and (task["priority"] or "Medium") != priority_filter:
+            continue
+        if date_filter and task["deadline"] and str(task["deadline"]) < date_filter.isoformat():
+            continue
+        filtered.append(task)
 
-        for task in project_tasks:
+    rows = [{
+        "Task ID": t["task_id"],
+        "Employee": EMPLOYEE_SLUG_MAP.get(t["employee"], t["employee"]),
+        "Title": t["title"] or t["description"],
+        "Priority": t["priority"] or "Medium",
+        "Status": normalize_status(t["status"]),
+        "Deadline": t["deadline"] or "",
+        "Created": t["created_at"],
+    } for t in filtered]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, alt="Live agency task board")
 
-            local = local_task_lookup.get(
-                task["task_id"], {}
-            )
+    for task in filtered:
+        with st.expander(f'{task["task_id"]} | {task["title"] or task["description"]}'):
+            st.write("**Assigned by:**", task["assigned_by"] or "Project Manager")
+            st.write("**Description:**", task["description"])
+            st.write("**Status:**", normalize_status(task["status"]))
+            st.write("**Output:**", task["output"] or "No output recorded")
+            st.write("**Error / block reason:**", task["error"] or "None")
+            b1, b2, b3 = st.columns(3)
+            if b1.button("Start", key=f"start_{task['task_id']}"):
+                update_task_status(task["task_id"], "In Progress")
+                st.rerun()
+            if b2.button("Complete", key=f"complete_{task['task_id']}"):
+                update_task_status(task["task_id"], "Completed", output=task["output"] or "Task completed in the Boss Command Center.")
+                st.rerun()
+            if b3.button("Block", key=f"block_{task['task_id']}"):
+                update_task_status(task["task_id"], "Blocked", error="Waiting for clarification or external input.")
+                st.rerun()
 
-            if task["employee"] == "quality-auditor":
-                qa_task = task
+
+elif page == "Reports":
+    st.title("Agency reports")
+    today = datetime.now(timezone.utc).date()
+    week = today - timedelta(days=7)
+    completed_week = []
+    for task in tasks:
+        if normalize_status(task["status"]) != "Completed":
+            continue
+        stamp = task["completed_at"] or task["completed_at"] or task["created_at"]
+        try:
+            if datetime.fromisoformat(stamp).date() >= week:
+                completed_week.append(task)
+        except Exception:
+            pass
+
+    with st.container(horizontal=True):
+        st.metric("Tasks today", sum((t["created_at"] or "").startswith(today.isoformat()) for t in tasks), border=True)
+        st.metric("Completed this week", len(completed_week), border=True)
+        st.metric("Blocked", sum(normalize_status(t["status"]) == "Blocked" for t in tasks), border=True)
+        st.metric("Published posts today", 0, border=True)
+
+    report_rows = []
+    for name, slug, _, role in EMPLOYEES:
+        employee_tasks = [t for t in tasks if t["employee"] == slug]
+        completed_count = sum(normalize_status(t["status"]) == "Completed" for t in employee_tasks)
+        pending_count = sum(normalize_status(t["status"]) in ("Queued", "In Progress", "Blocked") for t in employee_tasks)
+        durations = []
+        for t in employee_tasks:
+            if t["created_at"] and t["completed_at"]:
+                try:
+                    durations.append((datetime.fromisoformat(t["completed_at"]) - datetime.fromisoformat(t["created_at"])).total_seconds() / 3600)
+                except Exception:
+                    pass
+        report_rows.append({
+            "Employee": name,
+            "Role": role,
+            "Completed": completed_count,
+            "Pending": pending_count,
+            "Average hours": round(sum(durations) / len(durations), 2) if durations else 0,
+        })
+    st.subheader("Per-employee report")
+    report_df = pd.DataFrame(report_rows)
+    st.dataframe(report_df, hide_index=True, alt="Employee performance report")
+
+    csv_data = report_df.to_csv(index=False).encode("utf-8")
+    st.download_button("Download report CSV", csv_data, "searchpilot_agency_report.csv", "text/csv", width="stretch")
+
+
+elif page == "Project Manager chat":
+    st.title("Chat with the Project Manager")
+    key = "project-manager"
+    for message in get_chat(key):
+        with st.chat_message(message["role"], avatar=":material/smart_toy:" if message["role"] == "assistant" else None):
+            st.write(message["message"])
+    prompt = st.chat_input("Ask about live agency work")
+    if prompt:
+        with st.chat_message("user"):
+            st.write(prompt)
+        add_chat(key, "user", prompt)
+
+        if "assign" in prompt.lower():
+            import re
+            match = re.search(r"to\s+(Project Manager|Keyword Researcher|SEO Content Writer|Technical SEO Auditor|AEO Specialist|Competitor Analyst|Performance Analyst|Quality Auditor)\s*:\s*(.+)", prompt, re.I)
+            if match:
+                employee_label = next((n for n in EMPLOYEE_MAP if n.lower() == match.group(1).lower()), None)
+                if employee_label and projects:
+                    description = match.group(2).strip()
+                    deadline = (date.today() + timedelta(days=1)).isoformat()
+                    task_id = create_boss_task(projects[0]["project_id"], description[:80], description, EMPLOYEE_MAP[employee_label], "Medium", deadline)
+                    response = f"Task **{task_id}** created and assigned to {employee_label}, due tomorrow."
+                else:
+                    response = "I could not identify an employee or there is no active client project."
             else:
-                qa_task = None
-
-            if task["employee"] != "quality-auditor":
-
-                specialist_rows.append({
-                    "Employee": task["employee"],
-                    "Task Status": task["status"],
-                    "Verification": local.get(
-                        "verification_status",
-                        "Not recorded"
-                    ),
-                    "Revision Attempts": local.get(
-                        "revision_attempts",
-                        0
-                    ),
-                    "Error": task["error"] or "None"
-                })
-
-        qa_task = next(
-            (
-                task for task in project_tasks
-                if task["employee"] == "quality-auditor"
-            ),
-            None
-        )
-
-        if qa_task:
-
-            st.metric(
-                "Quality Auditor Status",
-                qa_task["status"]
-            )
-
-            qa_output = parse_json(qa_task["output"])
-
-            if qa_output:
-                st.json(qa_output)
-
-        show_table(specialist_rows)
-
-        approved = sum(
-            1 for row in specialist_rows
-            if row["Task Status"] == "Completed"
-            and row["Verification"] == "Approved"
-        )
-
-        st.metric("Approved Specialist Reports", f"{approved}/6")
-
-
-    # =================================================
-    # ACTIVITY LOGS
-    # =================================================
-
-    elif page == "Activity Logs":
-
-        section("Employee Activity Logs")
-
-        show_table([
-            {
-                "Timestamp": log["timestamp"],
-                "Agent": log["agent_name"],
-                "Task": log["task_performed"],
-                "Status": log["output_status"]
-            }
-            for log in project_logs
-        ])
-
-
-    # =================================================
-    # REPORTS
-    # =================================================
-
-    elif page == "Reports":
-
-        section("Generated Reports")
-
-        show_table(project_reports)
-
-        report_folder = REPORTS_DIR / project_id
-
-        if report_folder.exists():
-
-            for report_file in sorted(report_folder.glob("*.md")):
-
-                with st.expander(f"📄 {report_file.name}"):
-
-                    content = report_file.read_text(
-                        encoding="utf-8",
-                        errors="replace"
-                    )
-
-                    st.markdown(content[:12000])
-
-                    st.download_button(
-                        "Download Report",
-                        data=content.encode("utf-8"),
-                        file_name=report_file.name,
-                        mime="text/markdown",
-                        key=f"download_{project_id}_{report_file.name}"
-                    )
-
+                response = "To assign work, use: `Assign to SEO Content Writer: create 3 LinkedIn posts about our new service, due tomorrow.`"
         else:
-            st.info("No report files found for this project.")
+            response = pm_answer(prompt)
+        with st.chat_message("assistant", avatar=":material/smart_toy:"):
+            st.write(response)
+        add_chat(key, "assistant", response)
 
 
-    # =================================================
-    # EMAIL DELIVERIES
-    # =================================================
-
-    elif page == "Email Deliveries":
-
-        section(
-            "Client Email Delivery",
-            "Final report delivery records for the selected client."
-        )
-
-        if project_emails:
-
-            show_table([
-                {
-                    "Recipient": email["recipient"],
-                    "Subject": email["subject"],
-                    "Status": email["status"],
-                    "Created": email["created_at"],
-                    "Sent At": email["sent_at"],
-                    "Error": email["error"]
-                }
-                for email in project_emails
-            ])
-
-            latest_email = project_emails[0]
-
-            if latest_email["status"] == "Sent":
-                st.success(
-                    f"Final report sent to {latest_email['recipient']}."
-                )
-
-            elif latest_email["status"] == "Failed":
-                st.error(
-                    f"Email delivery failed: {latest_email['error']}"
-                )
-
-            else:
-                st.info(
-                    f"Email status: {latest_email['status']}"
-                )
-
+elif page == "Employee chat":
+    st.title("Chat with an employee")
+    employee_label = st.selectbox("Employee", [name for name, *_ in EMPLOYEES])
+    employee_slug = EMPLOYEE_MAP[employee_label]
+    for message in get_chat(employee_slug):
+        with st.chat_message(message["role"], avatar=":material/person:" if message["role"] == "assistant" else None):
+            st.write(message["message"])
+    prompt = st.chat_input(f"Message {employee_label}")
+    if prompt:
+        add_chat(employee_slug, "user", prompt)
+        employee_tasks = [t for t in tasks if t["employee"] == employee_slug]
+        active = [t for t in employee_tasks if normalize_status(t["status"]) in ("Queued", "In Progress", "Blocked")]
+        if active:
+            response = f"I currently have {len(active)} open task(s). Latest task: **{active[0]['title'] or active[0]['description']}**."
         else:
-            st.info(
-                "No email delivery records exist for this project yet."
-            )
-
-        st.caption(
-            "Emails are sent by the project workflow only after all six "
-            "specialist reports receive approval."
-        )
+            response = "I have no open tasks. I am currently idle and ready for a new assignment."
+        add_chat(employee_slug, "assistant", response)
+        st.rerun()
 
 
-    # =================================================
-    # WEBSITE EVIDENCE
-    # =================================================
-
-    elif page == "Website Evidence":
-
-        section("Website Crawling Evidence")
-
-        if project_evidence:
-
-            evidence_types = sorted({
-                str(item["evidence_type"])
-                for item in project_evidence
-            })
-
-            selected_type = st.selectbox(
-                "Evidence Type",
-                ["All"] + evidence_types
-            )
-
-            filtered = [
-                item for item in project_evidence
-                if selected_type == "All"
-                or item["evidence_type"] == selected_type
-            ]
-
-            show_table(filtered)
-
-            csv_data = pd.DataFrame(filtered).to_csv(
-                index=False
-            ).encode("utf-8")
-
-            st.download_button(
-                "Download Evidence CSV",
-                data=csv_data,
-                file_name=f"{project_id}_evidence.csv",
-                mime="text/csv"
-            )
-
-        else:
-            st.info("No website evidence collected yet.")
-
-
-# =====================================================
-# FOOTER
-# =====================================================
-
-st.markdown("---")
-
-st.markdown("""
-<div style="text-align:center;color:#858ba8;font-size:12px;padding:10px;">
-    SearchPilot AI | SEO & AEO Automation Agency | 2026
-</div>
-""", unsafe_allow_html=True)
+elif page == "Employee overview":
+    st.title("AI employee overview")
+    cols = st.columns(2)
+    for index, (name, slug, icon, role) in enumerate(EMPLOYEES):
+        employee_tasks = [t for t in tasks if t["employee"] == slug]
+        open_tasks = [t for t in employee_tasks if normalize_status(t["status"]) in ("Queued", "In Progress", "Blocked")]
+        active = bool(open_tasks)
+        today = datetime.now(timezone.utc).date().isoformat()
+        today_output = sum((t["completed_at"] or "").startswith(today) for t in employee_tasks)
+        with cols[index % 2]:
+            with st.container(border=True):
+                st.markdown(f"{icon} **{name}**")
+                st.caption(role)
+                st.write("Status:", ":green[Active]" if active else "Idle")
+                st.write("Current task:", open_tasks[0]["title"] or open_tasks[0]["description"] if open_tasks else "No active task")
+                st.metric("Today's output", today_output)

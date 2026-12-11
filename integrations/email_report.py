@@ -6,6 +6,7 @@ from datetime import datetime
 from email.message import EmailMessage
 from collections import Counter
 from dotenv import load_dotenv
+from integrations.google_sheets import read_task_ledger
 
 load_dotenv()
 
@@ -500,7 +501,7 @@ def send_daily_email():
             "Gmail credentials missing in .env"
         )
 
-    body = generate_daily_report()
+    body = generate_ledger_daily_report()
 
     message = EmailMessage()
 
@@ -525,6 +526,67 @@ def send_daily_email():
     print("DETAILED DAILY REPORT EMAIL SENT SUCCESSFULLY!")
 
     print(f"Recipient: {recipient_email}")
+
+
+def generate_ledger_daily_report():
+    tasks = read_task_ledger()
+    today = datetime.now().astimezone().date()
+    today_tasks = [
+        task for task in tasks
+        if parse_timestamp(task.get("Timestamp", ""))
+        and parse_timestamp(task.get("Timestamp", "")).date() == today
+    ]
+    statuses = Counter(task.get("Status", "Unknown") for task in tasks)
+    employee_tasks = {}
+    for task in tasks:
+        employee = task.get("Agent Name", "Unknown")
+        employee_tasks.setdefault(employee, []).append(task)
+
+    lines = [
+        "SEARCHPILOT AI - DAILY AGENCY STATUS BULLETIN",
+        "=" * 54,
+        f"Report date: {today.strftime('%d %B %Y')}",
+        f"Generated: {datetime.now().astimezone().strftime('%H:%M:%S')}",
+        "",
+        "AGENCY SUMMARY",
+        f"Total ledger tasks: {len(tasks)}",
+        f"Tasks created today: {len(today_tasks)}",
+        f"Completed: {statuses.get('Completed', 0)}",
+        f"In progress: {statuses.get('In Progress', 0)}",
+        f"Blocked: {statuses.get('Blocked', 0)}",
+        f"Queued: {statuses.get('Queued', 0)}",
+        "",
+        "EMPLOYEE KPI SUMMARY",
+    ]
+    for employee, records in sorted(employee_tasks.items()):
+        completed = sum(record.get("Status") == "Completed" for record in records)
+        active = sum(record.get("Status") in ("Queued", "In Progress", "Blocked") for record in records)
+        lines.append(
+            f"{employee}: {completed} completed, {active} pending/active, "
+            f"{sum(record.get('Status') == 'Blocked' for record in records)} blocked"
+        )
+
+    lines.extend(["", "TASK DETAIL"])
+    active_tasks = [
+        task for task in tasks
+        if task.get("Status") in ("Queued", "In Progress", "Blocked")
+    ]
+    if active_tasks:
+        for task in active_tasks:
+            lines.append(
+                f"{task['Task ID']} | {task['Agent Name']} | "
+                f"{task['Status']} | {task['Task Description']}"
+            )
+    else:
+        lines.append("No tasks are currently queued, active, or blocked.")
+
+    lines.extend([
+        "",
+        "Source: live Google Sheet task ledger",
+        "Regards,",
+        "SearchPilot AI Project Manager",
+    ])
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

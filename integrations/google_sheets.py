@@ -1,5 +1,7 @@
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from google.oauth2.service_account import Credentials
@@ -7,12 +9,8 @@ from googleapiclient.discovery import build
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-CREDENTIALS_FILE = (
-    BASE_DIR / "integrations" / "google_service_account.json"
-)
-
-# Your Google Spreadsheet ID
-SPREADSHEET_ID = "1VewDGhMGjMOybY_MlR9aWM5l9OfUN43Qip1d3NHrjxk"
+CREDENTIALS_FILE = BASE_DIR / "integrations" / "google_service_account.json"
+SPREADSHEET_ID = os.getenv("GOOGLE_SHEET_ID", "")
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets"
@@ -20,15 +18,26 @@ SCOPES = [
 
 
 def get_sheets_service():
-    if not CREDENTIALS_FILE.exists():
-        raise FileNotFoundError(
-            "Google Service Account JSON file not found."
-        )
+    if not SPREADSHEET_ID:
+        raise ValueError("GOOGLE_SHEET_ID is not configured.")
 
-    credentials = Credentials.from_service_account_file(
-        str(CREDENTIALS_FILE),
-        scopes=SCOPES
-    )
+    credentials_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
+    if credentials_json:
+        credentials_info = json.loads(credentials_json)
+        credentials = Credentials.from_service_account_info(
+            credentials_info,
+            scopes=SCOPES,
+        )
+    elif CREDENTIALS_FILE.exists():
+        credentials = Credentials.from_service_account_file(
+            str(CREDENTIALS_FILE),
+            scopes=SCOPES,
+        )
+    else:
+        raise FileNotFoundError(
+            "Configure GOOGLE_SERVICE_ACCOUNT_JSON or add "
+            "integrations/google_service_account.json."
+        )
 
     return build("sheets", "v4", credentials=credentials)
 
@@ -37,15 +46,21 @@ def setup_headers():
     service = get_sheets_service()
 
     values = [[
+        "Task ID",
         "Timestamp",
+        "Assigned By",
         "Agent Name",
-        "Task Performed",
-        "Output Status"
+        "Task Description",
+        "Priority",
+        "Status",
+        "Output / Result Link",
+        "Completion Time",
+        "Deadline",
     ]]
 
     service.spreadsheets().values().update(
         spreadsheetId=SPREADSHEET_ID,
-        range="Sheet1!A1:D1",
+        range="Sheet1!A1:J1",
         valueInputOption="RAW",
         body={"values": values}
     ).execute()
@@ -72,3 +87,84 @@ def log_activity(timestamp, agent_name, task_performed, output_status):
     ).execute()
 
     print(f"Google Sheets log saved: {agent_name}")
+
+
+def log_task(
+    task_id,
+    timestamp,
+    assigned_by,
+    agent_name,
+    description,
+    priority,
+    status,
+    result_link="",
+    completion_time="",
+    deadline="",
+):
+    """Create or update one ledger row for a task."""
+    service = get_sheets_service()
+    values = [[
+        task_id,
+        timestamp,
+        assigned_by,
+        agent_name,
+        description,
+        priority,
+        status,
+        result_link,
+        completion_time,
+        deadline,
+    ]]
+    response = service.spreadsheets().values().get(
+        spreadsheetId=SPREADSHEET_ID,
+        range="Sheet1!A2:J",
+    ).execute()
+
+
+def read_task_ledger():
+    service = get_sheets_service()
+    response = service.spreadsheets().values().get(
+    spreadsheetId=SPREADSHEET_ID,
+    range="Sheet1!A2:J",
+    ).execute()
+    headers = [
+    "Task ID",
+    "Timestamp",
+    "Assigned By",
+    "Agent Name",
+    "Task Description",
+    "Priority",
+    "Status",
+    "Output / Result Link",
+    "Completion Time",
+    "Deadline",
+    ]
+    return [
+    dict(zip(headers, row + [""] * (len(headers) - len(row))))
+    for row in response.get("values", [])
+    ]
+    rows = response.get("values", [])
+    row_number = next(
+        (
+            index + 2
+            for index, row in enumerate(rows)
+            if row and row[0] == task_id
+        ),
+        None,
+    )
+
+    if row_number:
+        service.spreadsheets().values().update(
+            spreadsheetId=SPREADSHEET_ID,
+            range=f"Sheet1!A{row_number}:J{row_number}",
+            valueInputOption="USER_ENTERED",
+            body={"values": values},
+        ).execute()
+    else:
+        service.spreadsheets().values().append(
+            spreadsheetId=SPREADSHEET_ID,
+            range="Sheet1!A:J",
+            valueInputOption="USER_ENTERED",
+            insertDataOption="INSERT_ROWS",
+            body={"values": values},
+        ).execute()

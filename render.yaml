@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: searchpilot-ai
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m streamlit run dashboard/app.py --server.address 0.0.0.0 --server.port $PORT --server.headless true
+    healthCheckPath: /
+    disk:
+      name: searchpilot-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: SEARCHPILOT_DB_PATH
+        value: /var/data/searchpilot.db
+      - key: BOSS_USERNAME
+        sync: false
+      - key: BOSS_PASSWORD
+        sync: false
+      - key: GOOGLE_SHEET_ID
+        sync: false
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GMAIL_ADDRESS
+        sync: false
+      - key: GMAIL_APP_PASSWORD
+        sync: false
+      - key: GMAIL_TO
+        sync: false

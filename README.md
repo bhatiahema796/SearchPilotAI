@@ -227,6 +227,7 @@ launching the dashboard. Do not commit the `.env` file or share these values.
 - [Agency proposal](docs/agency_proposal.md)
 - [Agency plan](docs/agency_plan.md)
 - [Project presentation](docs/SearchPilot_AI_Project_Presentation.pptx)
+- [8-minute dashboard demo](docs/SearchPilot_AI_Demo.webm)
 - [Dashboard screenshots](docs/screenshots/)
 - [Deployment configuration](render.yaml)
 - [Daily email workflow](.github/workflows/daily-email.yml)

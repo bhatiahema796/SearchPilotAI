@@ -6,14 +6,17 @@ from pathlib import Path
 
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
 
 CREDENTIALS_FILE = BASE_DIR / "integrations" / "google_service_account.json"
 SPREADSHEET_ID = os.getenv("GOOGLE_SHEET_ID", "")
 
 SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets"
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
 ]
 
 
@@ -40,6 +43,49 @@ def get_sheets_service():
         )
 
     return build("sheets", "v4", credentials=credentials)
+
+
+def create_ledger_spreadsheet(title="SearchPilot AI Task Ledger"):
+    if CREDENTIALS_FILE.exists():
+        credentials = Credentials.from_service_account_file(
+            str(CREDENTIALS_FILE),
+            scopes=SCOPES,
+        )
+    else:
+        credentials_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
+        if not credentials_json:
+            raise FileNotFoundError(
+                "Configure GOOGLE_SERVICE_ACCOUNT_JSON or add "
+                "integrations/google_service_account.json."
+            )
+        credentials = Credentials.from_service_account_info(
+            json.loads(credentials_json),
+            scopes=SCOPES,
+        )
+
+    sheets = build("sheets", "v4", credentials=credentials)
+    spreadsheet = sheets.spreadsheets().create(
+        body={
+            "properties": {"title": title},
+            "sheets": [{"properties": {"title": "Sheet1"}}],
+        }
+    ).execute()
+    spreadsheet_id = spreadsheet["spreadsheetId"]
+
+    owner_email = os.getenv("GMAIL_TO") or os.getenv("GMAIL_ADDRESS")
+    if owner_email:
+        drive = build("drive", "v3", credentials=credentials)
+        drive.permissions().create(
+            fileId=spreadsheet_id,
+            sendNotificationEmail=True,
+            body={
+                "type": "user",
+                "role": "writer",
+                "emailAddress": owner_email,
+            },
+        ).execute()
+
+    return spreadsheet_id
 
 
 def setup_headers():
@@ -119,30 +165,6 @@ def log_task(
         spreadsheetId=SPREADSHEET_ID,
         range="Sheet1!A2:J",
     ).execute()
-
-
-def read_task_ledger():
-    service = get_sheets_service()
-    response = service.spreadsheets().values().get(
-    spreadsheetId=SPREADSHEET_ID,
-    range="Sheet1!A2:J",
-    ).execute()
-    headers = [
-    "Task ID",
-    "Timestamp",
-    "Assigned By",
-    "Agent Name",
-    "Task Description",
-    "Priority",
-    "Status",
-    "Output / Result Link",
-    "Completion Time",
-    "Deadline",
-    ]
-    return [
-    dict(zip(headers, row + [""] * (len(headers) - len(row))))
-    for row in response.get("values", [])
-    ]
     rows = response.get("values", [])
     row_number = next(
         (
@@ -168,3 +190,27 @@ def read_task_ledger():
             insertDataOption="INSERT_ROWS",
             body={"values": values},
         ).execute()
+
+
+def read_task_ledger():
+    service = get_sheets_service()
+    response = service.spreadsheets().values().get(
+        spreadsheetId=SPREADSHEET_ID,
+        range="Sheet1!A2:J",
+    ).execute()
+    headers = [
+        "Task ID",
+        "Timestamp",
+        "Assigned By",
+        "Agent Name",
+        "Task Description",
+        "Priority",
+        "Status",
+        "Output / Result Link",
+        "Completion Time",
+        "Deadline",
+    ]
+    return [
+        dict(zip(headers, row + [""] * (len(headers) - len(row))))
+        for row in response.get("values", [])
+    ]

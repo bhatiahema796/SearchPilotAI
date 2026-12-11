@@ -141,7 +141,9 @@ add_bullets(slide, [
     "Daily email: completed, in-progress, blocked, queued, and employee KPIs.",
     "GitHub Actions runs the report daily and supports manual execution.",
     "Credentials are stored as deployment secrets and never committed.",
-], size=18)
+], top=1.55, height=2.7, size=16)
+add_image(slide, SCREENSHOTS / "google-sheet-ledger.png", 0.5, 4.15, 6.1, 2.7)
+add_image(slide, SCREENSHOTS / "email-evidence.png", 6.75, 4.15, 6.1, 2.7)
 add_footer(slide, 8)
 
 slide = prs.slides.add_slide(prs.slide_layouts[6])

@@ -2,15 +2,18 @@
 import os
 import json
 import smtplib
+import sys
 from datetime import datetime
 from email.message import EmailMessage
 from collections import Counter
 from dotenv import load_dotenv
-from integrations.google_sheets import read_task_ledger
 
 load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, BASE_DIR)
+
+from integrations.google_sheets import read_task_ledger
 
 LOG_FILE = os.path.join(BASE_DIR, "logs", "task_logs.json")
 TASK_FILE = os.path.join(BASE_DIR, "data", "tasks.json")
